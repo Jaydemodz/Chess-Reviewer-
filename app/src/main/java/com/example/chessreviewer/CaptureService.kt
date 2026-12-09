@@ -15,6 +15,7 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -41,6 +42,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class CaptureService : Service() {
@@ -62,8 +65,18 @@ class CaptureService : Service() {
     // reads screens that FLAG_SECURE turns black for the ordinary capture path
     private lateinit var secure: SecureCapture
     private var secureMode = false
-    private var lastSecureTry = 0L
-    private val SECURE_POLL_MS = 500L
+
+    // the root/Shizuku grab runs on its own thread: it can take seconds, and the analysis loop
+    // must not freeze behind it (a slow Shizuku screenshot is what made the panel look stuck)
+    private val secureLock = Any()
+    private var secureBusy = false
+    private var secureFrame: Bitmap? = null
+    private var secureRequestedAt = 0L
+    private var secureWarned = false
+
+    // when the last fresh frame arrived; a long gap means the capture path is lagging
+    private var lastFreshAt = 0L
+    private var lastStaleWarn = 0L
 
     // settings shared between the UI thread and the analysis loop
     @Volatile private var boardRect: IntArray? = null   // left, top, size (screen pixels)
@@ -92,8 +105,17 @@ class CaptureService : Service() {
 
     // overlay views
     private var panel: View? = null
+    private var panelLp: WindowManager.LayoutParams? = null
     private var statusView: TextView? = null
     private var frameView: View? = null
+    private var arrowView: ArrowOverlay? = null
+
+    // best-move arrow, shared between the capture loop and the main thread
+    @Volatile private var arrowsOn = true
+    @Volatile private var arrowHasMove = false
+    @Volatile private var arrowVisible = false
+    @Volatile private var arrowFrom = -1
+    @Volatile private var arrowTo = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -104,6 +126,7 @@ class CaptureService : Service() {
         engine = StockfishEngine(this)
         secure = SecureCapture(this, cacheDir)
         whiteAtBottom = prefs.getBoolean("whiteBottom", true)
+        arrowsOn = prefs.getBoolean("arrows", true)
         prefs.getString("tpl", null)?.let { templates = Templates.parse(it) }
         prefs.getString("rect", null)?.let { s ->
             val p = s.split(",").mapNotNull { it.toIntOrNull() }
@@ -195,6 +218,10 @@ class CaptureService : Service() {
         val rect = intArrayOf(f.left, f.top, f.size)
         boardRect = rect
         prefs.edit().putString("rect", "${f.left},${f.top},${f.size}").apply()
+        handler.post {
+            if (arrowsOn) ensureArrowOverlay()
+            if (arrowHasMove) arrowView?.setOrientation(whiteAtBottom)
+        }
         return rect
     }
 
@@ -224,7 +251,10 @@ class CaptureService : Service() {
         var src = frame
         var borrowed = false
         if (looksBlocked(src)) {
-            val shot = secure.grab(screenW, screenH)
+            // a finished secure frame may already be waiting; otherwise take one now, past
+            // the retry backoff, because the user just asked for it
+            var shot = takeSecureShot(1200)
+            if (shot == null) shot = secure.grab(screenW, screenH, force = true)
             if (shot != null && !looksBlocked(shot)) {
                 src = shot
                 borrowed = true
@@ -276,21 +306,61 @@ class CaptureService : Service() {
     /** one bitmap to analyse, and whether it is new pixels */
     private class Frame(val bitmap: Bitmap, val fresh: Boolean)
 
-    /** whatever MediaProjection last handed us, as a bitmap, or null when nothing arrived */
-    private fun takeProjectionFrame(): Bitmap? {
-        val img = try { reader?.acquireLatestImage() } catch (e: Exception) { null } ?: return null
-        try {
+    /** an ImageReader frame as an ARGB bitmap */
+    private fun imageToBitmap(img: Image): Bitmap? {
+        return try {
             val plane = img.planes[0]
             val rowPadding = plane.rowStride - plane.pixelStride * img.width
             val bmp = Bitmap.createBitmap(
                 img.width + rowPadding / plane.pixelStride, img.height, Bitmap.Config.ARGB_8888
             )
             bmp.copyPixelsFromBuffer(plane.buffer)
-            return bmp
+            bmp
         } catch (e: Exception) {
-            return null
+            null
+        }
+    }
+
+    /** whatever MediaProjection last handed us, as a bitmap, or null when nothing arrived */
+    private fun takeProjectionFrame(): Bitmap? {
+        val img = try { reader?.acquireLatestImage() } catch (e: Exception) { null } ?: return null
+        try {
+            return imageToBitmap(img)
         } finally {
             try { img.close() } catch (e: Exception) { }
+        }
+    }
+
+    /**
+     * A frame taken with the best-move arrow faded out. A screen capture photographs every
+     * overlay, so a visible arrow would be read as extra pieces on the board.
+     */
+    private fun frameWithoutArrow(): Bitmap? {
+        if (!arrowHasMove || !arrowVisible) return null
+        val hideAt = hideArrowForCapture()
+        if (hideAt == 0L) return null
+        try {
+            val deadline = hideAt + 160
+            while (SystemClock.uptimeMillis() < deadline) {
+                val img = try { reader?.acquireLatestImage() } catch (e: Exception) { null }
+                if (img == null) {
+                    Thread.sleep(5)
+                    continue
+                }
+                try {
+                    val now = SystemClock.uptimeMillis()
+                    // the display needs a frame or two to compose without the arrow
+                    if (img.timestamp / 1_000_000L >= hideAt + 34 || now >= hideAt + 90) {
+                        return imageToBitmap(img)
+                    }
+                } finally {
+                    try { img.close() } catch (e: Exception) { }
+                }
+                Thread.sleep(4)
+            }
+            return null
+        } finally {
+            restoreArrowAfterCapture()
         }
     }
 
@@ -303,7 +373,8 @@ class CaptureService : Service() {
      * path takes over on the next frame.
      */
     private fun resolveFrame(): Frame? {
-        val proj = takeProjectionFrame()
+        // when the arrow is up, only a frame captured after it faded out may be read
+        val proj = if (arrowHasMove && arrowVisible) frameWithoutArrow() else takeProjectionFrame()
         if (proj != null) {
             if (!looksBlocked(proj)) {
                 if (secureMode) {
@@ -313,44 +384,85 @@ class CaptureService : Service() {
                 return Frame(proj, true)
             }
             proj.recycle()
-            if (secureMode && SystemClock.uptimeMillis() - lastSecureTry < SECURE_POLL_MS) {
-                // between root reads: keep showing the last readable frame instead of flickering
-                lastFrame?.let { return Frame(it, false) }
-            }
-            if (secure.mode == SecureCapture.Mode.UNKNOWN) {
-                setStatus("This screen blocks capture. Checking root, then Shizuku, so I can read it anyway…")
-            }
-            val shot = secureShot()
-            if (shot != null) {
-                secureMode = true
-                return Frame(shot, true)
-            }
-            secureMode = false
+        }
+
+        // the screen came back black or empty: ask root/Shizuku for a frame, off this thread
+        requestSecureShot()
+        val shot = takeSecureShot()
+        if (shot != null) {
+            secureMode = true
+            return Frame(shot, true)
+        }
+        if (secure.mode == SecureCapture.Mode.UNKNOWN) {
+            setStatus("This screen blocks capture. Checking root, then Shizuku, so I can read it anyway…")
+        } else if (SystemClock.uptimeMillis() - secureRequestedAt > 3000 && !secureWarned) {
+            secureWarned = true
             blockedHint()
-            return null
         }
-        if (secureMode) {
-            val shot = secureShot()
-            if (shot != null) return Frame(shot, true)
-        }
-        lastFrame?.let { return Frame(it, false) }
+        val last = lastFrame
+        if (last != null) return Frame(last, false)
         return null
     }
 
-    /** Root or Shizuku screenshot of the display, throttled to one per SECURE_POLL_MS. */
-    private fun secureShot(): Bitmap? {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastSecureTry < SECURE_POLL_MS) return null
-        lastSecureTry = now
-        val shot = secure.grab(screenW, screenH)
-        if (shot == null || looksBlocked(shot)) {
-            shot?.recycle()
-            return null
+    /**
+     * Starts a root/Shizuku screenshot on its own thread. The analysis loop never waits for it:
+     * a slow grab (Shizuku often needs a couple of seconds) simply leaves the last readable
+     * frame on screen and the next finished grab is picked up by [takeSecureShot].
+     */
+    private fun requestSecureShot() {
+        if (!secure.canGrab()) return
+        synchronized(secureLock) {
+            if (secureBusy) return
+            secureBusy = true
+            secureRequestedAt = SystemClock.uptimeMillis()
         }
-        return shot
+        Thread {
+            val hideAt = hideArrowForCapture()
+            var shot: Bitmap? = null
+            try {
+                if (hideAt == 0L && arrowHasMove && arrowVisible) return@Thread
+                if (hideAt != 0L) Thread.sleep(60)
+                shot = secure.grab(screenW, screenH)
+                if (shot != null && looksBlocked(shot)) {
+                    shot.recycle()
+                    shot = null
+                }
+                if (shot != null) {
+                    synchronized(secureLock) {
+                        secureFrame?.recycle()
+                        secureFrame = shot
+                        secureWarned = false
+                    }
+                    shot = null   // the buffer now belongs to secureFrame
+                }
+            } catch (e: Exception) {
+                // secure.lastError keeps the reason; a later frame tries again
+            } finally {
+                if (hideAt != 0L) restoreArrowAfterCapture()
+                synchronized(secureLock) { secureBusy = false }
+            }
+        }.apply { isDaemon = true }.start()
+    }
+
+    /** A finished root/Shizuku frame, waiting up to [waitMs] for one that is in flight. */
+    private fun takeSecureShot(waitMs: Long = 0L): Bitmap? {
+        var waited = 0L
+        while (true) {
+            synchronized(secureLock) {
+                val b = secureFrame
+                if (b != null) {
+                    secureFrame = null
+                    return b
+                }
+            }
+            if (waited >= waitMs) return null
+            Thread.sleep(50)
+            waited += 50
+        }
     }
 
     private fun blockedHint() {
+        clearArrow()
         val detail = secure.lastError.take(90)
         setStatus(
             when (secure.mode) {
@@ -370,11 +482,27 @@ class CaptureService : Service() {
     }
 
     private fun tick() {
+        // the switch on the main screen can change while the overlay is running
+        val wantArrows = prefs.getBoolean("arrows", true)
+        if (wantArrows != arrowsOn) {
+            arrowsOn = wantArrows
+            if (!wantArrows) {
+                arrowHasMove = false
+                arrowVisible = false
+                handler.post { removeArrowOverlay() }
+            } else {
+                handler.post { ensureArrowOverlay() }
+                // draw the move for the position already on screen instead of waiting for the next one
+                if (stablePos != null) runEngine()
+            }
+        }
+
         if (resetRequested) {
             resetRequested = false
             observed = null; stablePos = null; stableKey = null
             pendingKey = null; pendingCount = 0
             tracker.reset()
+            clearArrow()
             reprocess = true
         }
 
@@ -383,18 +511,36 @@ class CaptureService : Service() {
             lastFrame?.recycle()
             lastFrame = picked.bitmap
         }
-        if (SystemClock.uptimeMillis() <= freshAfter) { frameFresh = false; return }
-        if (picked.fresh) frameFresh = true
-        if (!frameFresh) return
+        // Save works even while the capture path is lagging and only a stale frame is in hand.
+        // It is also the "try again" button: one tap re-arms detection, so a lost board or a
+        // failed read is retried on the next frame instead of waiting for the timer.
+        if (saveRequested) {
+            saveRequested = false
+            saveFrame(picked.bitmap)
+            failCount = 0
+            pendingKey = null
+            pendingCount = 0
+            lastDetect = 0L
+            reprocess = true
+            freshAfter = 0L
+            return
+        }
+        val nowTick = SystemClock.uptimeMillis()
+        if (nowTick <= freshAfter) { frameFresh = false; return }
+        if (picked.fresh) {
+            frameFresh = true
+            lastFreshAt = nowTick
+        }
+        if (!frameFresh) {
+            if (lastFreshAt != 0L && nowTick - lastFreshAt > 2500 && nowTick - lastStaleWarn > 4000) {
+                lastStaleWarn = nowTick
+                setStatus("Waiting for a fresh screenshot. Screen capture is running slowly; I'll read the board again as soon as one arrives.")
+            }
+            return
+        }
 
         val frame = picked.bitmap
         val newFrame = picked.fresh
-
-        if (saveRequested) {
-            saveRequested = false
-            saveFrame(frame)
-            return
-        }
 
         if (learnRequested) {
             learnRequested = false
@@ -439,7 +585,9 @@ class CaptureService : Service() {
         }
         if (!ok) {
             val now = SystemClock.uptimeMillis()
-            if (now - lastDetect > 3000) {
+            // a lost or failed board is re-detected quickly; a healthy one only now and then
+            val interval = if (stablePos == null || failCount > 0) 1200L else 3000L
+            if (now - lastDetect > interval) {
                 lastDetect = now
                 val found = detectBoard(frame)
                 if (found != null) {
@@ -450,14 +598,14 @@ class CaptureService : Service() {
             }
         }
         if (rect == null || px == null) {
-            if (newFrame) setStatus("Looking for the chess board on screen…")
+            if (newFrame) setStatus("Looking for the chess board on screen… (tap Save once to retry at once)")
             return
         }
 
         if (newFrame || reprocess) {
             reprocess = false
             val small = Vision.downscale(px, rect[2])
-            val obs = Vision.readPosition(small, tpl, whiteAtBottom)
+            val obs = Vision.readPosition(small, tpl, whiteAtBottom, stablePos)
             val tNow = SystemClock.uptimeMillis()
             if ((obs == null || (Chess.placement(obs) != Chess.START && startLike(obs))) && tNow - lastLearnTry > 1500) {
                 // maybe a new piece set / board theme: if the start position is on screen, learn it automatically
@@ -475,7 +623,7 @@ class CaptureService : Service() {
             }
             if (obs != null && Chess.placement(obs) != Chess.START && startLike(obs)) {
                 // maybe we're playing the other colour now: if reading it flipped gives the start position, flip
-                val alt = Vision.readPosition(small, tpl, !whiteAtBottom)
+                val alt = Vision.readPosition(small, tpl, !whiteAtBottom, stablePos)
                 if (alt != null && Chess.placement(alt) == Chess.START) {
                     whiteAtBottom = !whiteAtBottom
                     prefs.edit().putBoolean("whiteBottom", whiteAtBottom).apply()
@@ -486,13 +634,15 @@ class CaptureService : Service() {
             observed = obs
             if (obs == null) failCount++ else failCount = 0
             if (obs == null && (stableKey == null || failCount >= 4)) {
-                setStatus("Can't read the board (" + Vision.lastProblem + "). If the pieces or board colours look different from before, go back to the start of a game and I'll relearn them. Or tap Save and send me the picture.")
+                clearArrow()
+                setStatus("Can't read the board (" + Vision.lastProblem + "). Tap Save once: I'll retry at once and save a picture you can send me. If the pieces or board colours look different from before, go back to the start of a game and I'll relearn them.")
             }
         }
 
         if (turnFlipRequested) {
             turnFlipRequested = false
             tracker.blackToMove = !tracker.blackToMove
+            clearArrow()
             if (stablePos != null) runEngine()
         }
 
@@ -515,6 +665,7 @@ class CaptureService : Service() {
             pendingKey = null
             pendingCount = 0
             tracker.update(obs, whiteAtBottom)
+            clearArrow() // the old arrow belongs to the old position
             runEngine()
         }
     }
@@ -526,21 +677,24 @@ class CaptureService : Service() {
         // off the UI thread: setElo shares the engine's lock with a running analysis
         Thread { engine.setElo(v) }.start()
         setStatus("Stockfish strength: " + EngineSettings.label(v) + ". Tap Elo again to change it.")
-        if (stablePos != null) runEngine()
+        if (stablePos != null) Thread { runEngine() }.start()
     }
 
     private fun runEngine() {
         val pos = stablePos ?: return
         if (!engine.available()) {
+            clearArrow()
             setStatus("Stockfish isn't inside this APK (libstockfish.so missing). Check the 'Download Stockfish' step of the build.")
             return
         }
         setStatus("Thinking…")
         val r = engine.analyze(tracker.fen(pos))
         if (r == null) {
+            clearArrow()
             setStatus("The engine didn't answer. The position may be misread; try the Turn button.")
             return
         }
+        showArrow(r.best)
         setStatus(describe(r, pos))
     }
 
@@ -573,6 +727,131 @@ class CaptureService : Service() {
             String.format(Locale.US, "%+.2f", v)
         } else "?"
         return "$side to move\nBest: $move  ($b)\nEval (White): $ev"
+    }
+
+    // ------------------------------------------------------------------ best-move arrow
+
+    /**
+     * The arrow is its own see-through window, so it can sit over the board without taking
+     * touches. It is created under the control panel: if the board was only found after the
+     * panel was added, the panel is put back on top so its buttons stay reachable.
+     */
+    private fun ensureArrowOverlay() {
+        if (!arrowsOn) return
+        val r = boardRect ?: return
+        val existing = arrowView
+        if (existing == null) {
+            val v = ArrowOverlay(this)
+            val lp = overlayParams(r[2], r[2])
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            lp.x = r[0]
+            lp.y = r[1]
+            lp.alpha = 1f
+            try {
+                wm.addView(v, lp)
+                arrowView = v
+            } catch (e: Exception) {
+                return
+            }
+            arrowVisible = true
+            if (arrowHasMove) v.setMove(arrowFrom, arrowTo, whiteAtBottom)
+            val p = panel
+            val plp = panelLp
+            if (p != null && plp != null) {
+                try {
+                    wm.removeView(p)
+                    wm.addView(p, plp)
+                } catch (e: Exception) { }
+            }
+        } else {
+            val lp = existing.layoutParams as? WindowManager.LayoutParams ?: return
+            if (lp.width != r[2] || lp.height != r[2] || lp.x != r[0] || lp.y != r[1]) {
+                lp.width = r[2]
+                lp.height = r[2]
+                lp.x = r[0]
+                lp.y = r[1]
+                try { wm.updateViewLayout(existing, lp) } catch (e: Exception) { }
+            }
+            if (arrowHasMove) existing.setOrientation(whiteAtBottom)
+        }
+    }
+
+    private fun removeArrowOverlay() {
+        val v = arrowView ?: return
+        arrowView = null
+        try { wm.removeView(v) } catch (e: Exception) { }
+    }
+
+    /** Draws the engine's move as an arrow; anything that is not a square pair clears it. */
+    private fun showArrow(uci: String) {
+        if (uci.length < 4 ||
+            uci[0] !in 'a'..'h' || uci[1] !in '1'..'8' ||
+            uci[2] !in 'a'..'h' || uci[3] !in '1'..'8'
+        ) {
+            clearArrow()
+            return
+        }
+        val from = (uci[1] - '1') * 8 + (uci[0] - 'a')
+        val to = (uci[3] - '1') * 8 + (uci[2] - 'a')
+        if (from == to) {
+            clearArrow()
+            return
+        }
+        if (!arrowsOn) {
+            clearArrow()
+            return
+        }
+        arrowFrom = from
+        arrowTo = to
+        arrowHasMove = true
+        handler.post {
+            arrowView?.setMove(from, to, whiteAtBottom)
+            setArrowWindowVisible(true)
+        }
+    }
+
+    private fun clearArrow() {
+        if (!arrowHasMove && arrowFrom == -1 && arrowTo == -1) return
+        arrowFrom = -1
+        arrowTo = -1
+        arrowHasMove = false
+        handler.post {
+            arrowView?.clear()
+            setArrowWindowVisible(true) // nothing to hide; an empty arrow draws nothing
+        }
+    }
+
+    /** Alpha 0 on the window, so the next screenshot is the game with no arrow on it. */
+    private fun hideArrowForCapture(): Long {
+        if (arrowView == null || !arrowHasMove || !arrowVisible) return 0L
+        val applied = CountDownLatch(1)
+        handler.post {
+            setArrowWindowVisible(false)
+            applied.countDown()
+        }
+        try {
+            applied.await(50, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        // the main thread did not get to it (busy?): do not take a frame that still has the arrow
+        if (arrowVisible) return 0L
+        return SystemClock.uptimeMillis()
+    }
+
+    private fun restoreArrowAfterCapture() {
+        handler.post { if (arrowHasMove) setArrowWindowVisible(true) }
+    }
+
+    /** Must run on the main thread. */
+    private fun setArrowWindowVisible(on: Boolean) {
+        arrowVisible = on
+        val v = arrowView ?: return
+        val lp = v.layoutParams as? WindowManager.LayoutParams ?: return
+        val alpha = if (on) 1f else 0f
+        if (lp.alpha == alpha) return
+        lp.alpha = alpha
+        try { wm.updateViewLayout(v, lp) } catch (e: Exception) { }
     }
 
     // ------------------------------------------------------------------ overlay UI
@@ -625,7 +904,9 @@ class CaptureService : Service() {
         val status = TextView(this)
         status.setTextColor(Color.WHITE)
         status.textSize = 14f
-        status.text = "Open your chess game so the whole board is visible. At the START position tap Learn. That's it, the board is found automatically."
+        status.text = "Open your chess game so the whole board is visible. At the START position tap Learn. " +
+            "That's it, the board is found automatically" +
+            (if (arrowsOn) " and a green arrow points to the best move." else ".")
         statusView = status
         root.addView(status)
 
@@ -640,16 +921,21 @@ class CaptureService : Service() {
             b.setOnClickListener { action() }
             row.addView(b, LinearLayout.LayoutParams(0, (42 * d).toInt(), 1f))
         }
-        addButton("Learn") { learnRequested = true; setStatus("Learning…") }
+        addButton("Learn") { learnRequested = true; clearArrow(); setStatus("Learning…") }
         addButton("Flip") {
             whiteAtBottom = !whiteAtBottom
             prefs.edit().putBoolean("whiteBottom", whiteAtBottom).apply()
+            clearArrow()
             resetRequested = true
             setStatus("Board flipped: White is now at the " + (if (whiteAtBottom) "bottom." else "top."))
         }
         addButton("Turn") { turnFlipRequested = true }
         addButton("Elo") { cycleElo() }
-        addButton("Save") { saveRequested = true; setStatus("Saving a picture…") }
+        addButton("Save") {
+            saveRequested = true
+            secure.forceNextGrab()
+            setStatus("Saving a picture and retrying the board read…")
+        }
         addButton("Stop") { stopSelf() }
         root.addView(row)
 
@@ -661,6 +947,9 @@ class CaptureService : Service() {
         val lp = overlayParams(w, WindowManager.LayoutParams.WRAP_CONTENT)
         lp.x = (screenW - w) / 2
         lp.y = (screenH - 250 * d).toInt()
+        panelLp = lp
+        // add the arrow first: a window added later sits on top, and the buttons must stay on top
+        if (arrowsOn) ensureArrowOverlay()
         makeDraggable(root, lp)
         wm.addView(root, lp)
         panel = root
@@ -747,12 +1036,18 @@ class CaptureService : Service() {
     override fun onDestroy() {
         scope.cancel()
         try { frameView?.let { wm.removeView(it) } } catch (e: Exception) { }
+        try { arrowView?.let { wm.removeView(it) } } catch (e: Exception) { }
+        arrowView = null
         try { panel?.let { wm.removeView(it) } } catch (e: Exception) { }
         try { vdisplay?.release() } catch (e: Exception) { }
         try { projection?.stop() } catch (e: Exception) { }
         try { reader?.close() } catch (e: Exception) { }
         engine.stop()
         lastFrame?.recycle()
+        synchronized(secureLock) {
+            secureFrame?.recycle()
+            secureFrame = null
+        }
         super.onDestroy()
     }
 }

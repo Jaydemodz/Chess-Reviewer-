@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.chessreviewer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.5"
+        versionCode = 9
+        versionName = "1.8"
     }
 
     buildFeatures {

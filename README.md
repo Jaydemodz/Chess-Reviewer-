@@ -10,10 +10,49 @@ move from Stockfish. Protected screens (`FLAG_SECURE`) are read through root, or
 2. Tap **Start** and accept the screen-capture prompt.
 3. Open the chess game so the whole board is visible; a small panel floats at the bottom.
 4. With the pieces in the start position, tap **Learn** (once per piece set).
-5. Play. The board is found automatically and the best move updates by itself.
+5. Play. The board is found automatically, and a green arrow on the board points from the
+   piece Stockfish would move to the square it should land on.
 
 `Flip` swaps which side is at the bottom, `Turn` swaps whose move it is, `Save` writes what the
 app sees to `Pictures/ChessReviewer` so you can send it along when something looks wrong.
+
+## Best-move arrow
+
+The arrow is drawn in its own see-through, non-touchable window over the board, so tapping to
+move a piece works exactly as before. It follows `Flip` and disappears while the engine is
+thinking or when there is no legal move.
+
+Screen capture photographs every overlay, including this one, and the board reader would take
+the arrow for extra pieces. So the capture loop fades the arrow out for a frame or two before
+each screenshot (and while a root or Shizuku screenshot is taken) and puts it straight back;
+the arrow may shimmer very slightly while it is running.
+
+The switch **Draw a green arrow on the board for the best move** on the main screen turns it
+off (the choice is remembered). The text in the floating panel still names the move and its
+squares either way.
+
+## Highlighted squares (check, last move, selection)
+
+Chess apps draw coloured squares over the board: the red check square under a king, the yellow
+or blue last-move marks, a ring around the piece you picked up. Those colours used to hide the
+piece from the board reader, so a king in check would vanish and the panel said it could not
+read the board.
+
+The reader now fits a smooth background to each square. A tint or a glow follows that
+background; a piece does not, so the piece is whatever stands out from it. The same pass also
+drops the threshold on a tinted square, because a highlight blends over the piece and the
+square alike and shrinks the contrast between them. White and black are told apart by whether
+the piece is brighter or darker than its square, which a tint cannot flip. An empty
+highlighted square stays empty, and a piece under a highlight is read normally.
+
+## Slow captures
+
+A protected screen is read through Shizuku (or root) on a background thread, so a slow
+screenshot no longer freezes the analysis. While a new frame is on its way the last readable
+frame stays on screen. Save is also the retry button: it saves the most recent frame it has,
+asks for a fresh Shizuku or root screenshot straight away even if the last one failed, and
+starts the board search again. After a failed Shizuku read the app retries in under a second
+rather than leaving the panel blocked for five seconds.
 
 ## Stockfish strength (Elo)
 

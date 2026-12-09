@@ -38,11 +38,21 @@ class SecureCapture(context: Context, cacheDir: File) {
 
     /** Do not hammer a phone that has neither root nor Shizuku for every frame. */
     @Volatile private var retryAfter = 0L
+    private var failures = 0
+
+    /** Ignore a retry backoff on the next grab (the user tapped Save and wants one now). */
+    fun forceNextGrab() {
+        retryAfter = 0L
+    }
+
+    /** False while a failed read is waiting out its short retry backoff. */
+    fun canGrab(): Boolean = SystemClock.uptimeMillis() >= retryAfter
 
     /** The screen as a Bitmap, or null when this phone cannot do the bypass. */
-    fun grab(width: Int = 0, height: Int = 0): Bitmap? {
+    @Synchronized
+    fun grab(width: Int = 0, height: Int = 0, force: Boolean = false): Bitmap? {
         val now = SystemClock.uptimeMillis()
-        if (now < retryAfter) return null
+        if (!force && now < retryAfter) return null
 
         if (mode != Mode.SHIZUKU) {
             val fromRoot = root.grab()
@@ -50,6 +60,7 @@ class SecureCapture(context: Context, cacheDir: File) {
                 mode = Mode.ROOT
                 lastError = ""
                 retryAfter = 0L
+                failures = 0
                 return fromRoot
             }
         }
@@ -59,13 +70,17 @@ class SecureCapture(context: Context, cacheDir: File) {
             mode = Mode.SHIZUKU
             lastError = ""
             retryAfter = 0L
+            failures = 0
             return fromShizuku
         }
 
         mode = Mode.NONE
         lastError = shizuku.lastError.ifBlank { root.lastError }
-        // Shizuku may be started, or the user may grant access, while the overlay keeps running.
-        retryAfter = now + RETRY_MS
+        failures++
+        // A Shizuku read can fail for a moment (the service was restarted, or the previous
+        // capture was still running). Retry soon instead of leaving the panel blocked for 5s.
+        // With no root and no Shizuku there is nothing to retry, so back off.
+        retryAfter = now + if (shizuku.ready()) minOf(700L * failures, 3_000L) else RETRY_MS
         return null
     }
 

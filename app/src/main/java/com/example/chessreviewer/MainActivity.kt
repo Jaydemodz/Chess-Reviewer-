@@ -57,7 +57,8 @@ class MainActivity : Activity() {
             "2. Tap 'Start' and accept the screen-capture prompt.\n" +
             "3. Open your chess game so the whole board is visible. A small panel floats at the bottom.\n" +
             "4. With the pieces in the START position, tap 'Learn' (once per piece set).\n" +
-            "5. Play. The board is found automatically and the best move updates by itself.\n\n" +
+            "5. Play. The board is found automatically and the best move updates by itself; " +
+            "a green arrow on the board points from the piece to the square it should move to.\n\n" +
             "Flip = swap which side is at the bottom. Turn = swap whose turn it is. " +
             "Save = writes a picture of what the app sees to Pictures/ChessReviewer (for debugging).\n\n" +
             "Screens that block capture (FLAG_SECURE) come back black to a normal screen recording. " +
@@ -173,6 +174,15 @@ class MainActivity : Activity() {
             engine?.setElo(EngineSettings.targetElo(full, seek.progress))
         }
 
+        // -------------------------------------------------------------- best-move arrow
+
+        val arrowsChk = CheckBox(this)
+        arrowsChk.text = "Draw a green arrow on the board for the best move"
+        arrowsChk.isChecked = getSharedPreferences("chess", MODE_PRIVATE).getBoolean("arrows", true)
+        arrowsChk.setOnCheckedChangeListener { _, on ->
+            getSharedPreferences("chess", MODE_PRIVATE).edit().putBoolean("arrows", on).apply()
+        }
+
         val posLabel = TextView(this)
         posLabel.textSize = 16f
         posLabel.text = "\nAnalyze a position by hand:"
@@ -204,6 +214,7 @@ class MainActivity : Activity() {
         col.addView(strengthOut)
         col.addView(seek)
         col.addView(fullChk)
+        col.addView(arrowsChk)
         col.addView(posLabel)
         col.addView(posInput)
         col.addView(analyzeBtn)
